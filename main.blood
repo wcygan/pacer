@@ -1,7 +1,13 @@
 namespace pacer
 
+priv const LOCK_CHECK_PACING_NS: u64 = 500_000_000
+priv const CONNTRACK_PACING_NS: u64 = 1_000_000_000
+priv const IDLE_POLL_MS: i32 = 2000
+priv const IDLE_POLL_NS: u64 = 2_000_000_000
+priv const CONNTRACK_BUF_CAP: u64 = 262_144
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LinuxRt } {
         try { run_cli()? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("pacer: I/O error on stdout")
@@ -17,8 +23,8 @@ priv fn run_cli() -> u8 needs {
     std.sys.Fs,
     std.sys.Net,
     std.sys.Clock,
-    std.tasks.Tasks,
     std.os.Libc,
+    LinuxRt,
 } fails { std.sys.IoError } {
     let args = std.os.args()
     let opts = try { parse_args(args)? } catch {
@@ -41,28 +47,86 @@ priv fn run_cli() -> u8 needs {
         },
     }
 
-    // Unconnected UDP socket avoids async ECONNREFUSED errors from stray ICMP Port Unreachable.
+    let (slack_ok, prio_ok) = tune_linux_rt()
+
     let family = match addr {
         .V4 { .. } => std.sys.IpFamily.V4,
         .V6 { .. } => std.sys.IpFamily.V6,
     }
-    let fd = try { std.sys.Net.socket(family, std.sys.SockKind.Datagram)? } catch {
+    let tx_fd = try { std.sys.Net.socket(family, std.sys.SockKind.Datagram)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("error: failed to open UDP socket for ${opts.target}")
             return 1
         },
     }
-    defer std.sys.Net.close_quiet(move fd)
+    defer std.sys.Net.close_quiet(move tx_fd)
 
-    let dscp_applied = apply_dscp_cs1(fd, family)
+    let dscp_applied = apply_dscp_cs1(tx_fd, family)
     if !dscp_applied {
         std.sys.Stdio.eprintln("pacer: warning: could not set DSCP CS1 (IP_TOS=0x20); continuing")
     }
 
+    // Connected UDP socket caches kernel route (sk_dst_cache); send_connected handles ECONNREFUSED.
+    let connected = try {
+        std.sys.Net.connect_fd(tx_fd, addr)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !connected {
+        std.sys.Stdio.eprintln("error: failed to connect UDP socket to ${opts.target}")
+        return 1
+    }
+
+    let try_bpf = !opts.force_on && match opts.detect_mode {
+        .Bpf => true,
+        .Conntrack => false,
+        .Auto => !opts.conntrack_explicit,
+    }
+
+    let bpf_fd: Option<std.os.Fd> = if try_bpf {
+        let ip_be: u32 = if opts.gaming_ip.is_empty() {
+            0
+        } else {
+            match parse_ipv4_be(opts.gaming_ip) {
+                .Some(v) => v,
+                .None => {
+                    if opts.detect_mode is .Bpf {
+                        std.sys.Stdio.eprintln("error: --detect bpf requires valid IPv4 --gaming-ip (got '${opts.gaming_ip}')")
+                        return 2
+                    }
+                    std.sys.Stdio.eprintln("pacer: warning: invalid IPv4 --gaming-ip '${opts.gaming_ip}' for BPF; falling back to conntrack")
+                    0
+                },
+            }
+        }
+        let ip_valid_for_bpf = opts.gaming_ip.is_empty() || ip_be != 0
+        if ip_valid_for_bpf {
+            match open_cs2_bpf(ip_be, opts.port_ranges.view_of()) {
+                .Ok(fd) => .Some(move fd),
+                .Err(code) => {
+                    if opts.detect_mode is .Bpf {
+                        std.sys.Stdio.eprintln("error: --detect bpf failed (errno=$code)")
+                        return 1
+                    }
+                    std.sys.Stdio.eprintln("pacer: BPF unavailable (errno=$code); falling back to conntrack")
+                    .None
+                },
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    defer close_opt_fd(move bpf_fd)
+
+    let using_bpf = bpf_fd.is_some()
     let timeouts = resolve_conntrack_timeouts(opts)
     let cfg = default_config()
     cfg.interval_ns = opts.interval_us * 1_000
     cfg.idle_timeout_ns = opts.idle_ms * 1_000_000
+    cfg.poll_interval_ns = IDLE_POLL_NS
     cfg.payload_mode = opts.payload_mode
     cfg.force_on = opts.force_on
 
@@ -71,156 +135,187 @@ priv fn run_cli() -> u8 needs {
         .Stamped => "stamped (20B)",
     }
     let dscp_label = if dscp_applied { "cs1(0x20)" } else { "default" }
+    let detect_label = if cfg.force_on {
+        "force"
+    } else if using_bpf {
+        "bpf"
+    } else {
+        "conntrack"
+    }
+    let slack_label = if slack_ok { "1ns" } else { "default" }
+    let nice_label = if prio_ok { "-10" } else { "default" }
     std.sys.Stdio.write_out(
-        "pacer: target=${opts.target} interval=${opts.interval_us}us spin=${opts.spin_us}us mode=$mode_label dscp=$dscp_label udp_stream_ttl=${timeouts.udp_stream_timeout_s}s lock=${opts.lock_file} log=${opts.session_log}\n",
+        "pacer: v0.3.0 target=${opts.target} detect=$detect_label interval=${opts.interval_us}us spin=${opts.spin_us}us mode=$mode_label dscp=$dscp_label timerslack=$slack_label nice=$nice_label lock=${opts.lock_file} log=${opts.session_log}\n",
     )?
 
-    // Synchronously compute initial poll status so startup state is deterministic at t=0.
-    let init_buf = std.bytes.Bytes.with_capacity(65536)
+    // Pre-allocate once before the single-threaded hot loop (zero per-packet heap allocs).
     let gaming_ip_bytes = std.bytes.of_str(opts.gaming_ip)
-    let (init_status, init_pkts, init_had_pkts) = poll_host_status(
-        opts.lock_file,
-        opts.conntrack_path,
-        gaming_ip_bytes.view_of(),
-        opts.port_ranges.view_of(),
-        timeouts,
-        cfg.force_on,
-        mut init_buf,
-        0,
-        false,
-    )
+    let ct_buf: Vec<u8> = if !using_bpf && !cfg.force_on {
+        alloc_zeroed_buf(CONNTRACK_BUF_CAP)
+    } else {
+        []
+    }
+    let prev_pkts: u64 = 0
+    let had_pkts = false
+    let last_ct_status = PollStatus.Cs2Idle
+    let last_ct_check_ns: u64 = 0
+    let last_lock_check_ns: u64 = 0
+    let locked_cached = false
 
-    let shared_status = std.sync.Atomic.new<u64>(encode_poll_status(init_status))
-    let stop_poller = std.sync.Atomic.new<bool>(false)
+    let payload_buf = std.bytes.Bytes.with_capacity(20)
+    if cfg.payload_mode is .Zero {
+        // Pre-encode 18 zero bytes ONCE before entering the loop.
+        encode_payload(mut payload_buf, PayloadMode.Zero, 0, 0)
+    }
 
-    // Clone poll inputs for background poller thread so TX loop never touches /proc or allocates.
-    let p_lock = opts.lock_file.clone()
-    let p_ct = opts.conntrack_path.clone()
-    let p_ip = std.bytes.of_str(opts.gaming_ip)
-    let p_ranges = opts.port_ranges.clone()
-    let p_force = cfg.force_on
+    let st = initial_state()
+    let prev_mode = st.mode
+    let send_errors: u64 = 0
+    let gaps = new_gap_telemetry()
+    let spin_ns = opts.spin_us * 1_000
 
-    scope {
-        let poller = fork {
-            let poll_buf = std.bytes.Bytes.with_capacity(65536)
-            let prev_pkts = init_pkts
-            let had_pkts = init_had_pkts
-            let elapsed_ms: u64 = 0
-            while !stop_poller.load(std.sync.Ordering.Acquire) {
-                std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
-                elapsed_ms += 50
-                if elapsed_ms >= 500 && !stop_poller.load(std.sync.Ordering.Acquire) {
-                    elapsed_ms = 0
-                    let (st_now, pkts_now, has_pkts_now) = poll_host_status(
-                        p_lock,
-                        p_ct,
-                        p_ip.view_of(),
-                        p_ranges.view_of(),
-                        timeouts,
-                        p_force,
-                        mut poll_buf,
-                        prev_pkts,
-                        had_pkts,
-                    )
-                    prev_pkts = pkts_now
-                    had_pkts = has_pkts_now
-                    shared_status.store(encode_poll_status(st_now), std.sync.Ordering.Release)
+    loop (done: bool = false) {
+        if done {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+
+        // Lockfile check: always in idle/locked_out; every 500 ms (once per 200 pkts) while pacing.
+        let need_lock_check = !(st.mode is .Pacing) ||
+            last_lock_check_ns == 0 ||
+            (now_ns >= last_lock_check_ns && now_ns - last_lock_check_ns >= LOCK_CHECK_PACING_NS)
+        if need_lock_check {
+            locked_cached = is_lockfile_present(opts.lock_file)
+            last_lock_check_ns = now_ns
+        }
+
+        let status = if locked_cached {
+            // Discard any queued BPF packets while locked out so unlock starts cleanly idle.
+            if bpf_fd is .Some(b_fd) {
+                let _ = drain_bpf(b_fd)
+            }
+            PollStatus.LockedOut
+        } else if cfg.force_on {
+            PollStatus.Cs2Active
+        } else if bpf_fd is .Some(b_fd) {
+            if st.mode is .LockedOut {
+                // Drain stale packets from lockout period before transitioning to Idle.
+                let _ = drain_bpf(b_fd)
+                PollStatus.Cs2Idle
+            } else if drain_bpf(b_fd) {
+                PollStatus.Cs2Active
+            } else {
+                PollStatus.Cs2Idle
+            }
+        } else {
+            // Adaptive conntrack fallback: scan once per 1000 ms while pacing, once per 2000 ms idle.
+            let need_ct = !(st.mode is .Pacing) ||
+                last_ct_check_ns == 0 ||
+                (now_ns >= last_ct_check_ns && now_ns - last_ct_check_ns >= CONNTRACK_PACING_NS)
+            if need_ct {
+                let (ct_st, pkts_now, has_pkts_now) = scan_conntrack_once(
+                    opts.conntrack_path,
+                    gaming_ip_bytes.view_of(),
+                    opts.port_ranges.view_of(),
+                    timeouts,
+                    mut ct_buf,
+                    prev_pkts,
+                    had_pkts,
+                )
+                prev_pkts = pkts_now
+                had_pkts = has_pkts_now
+                last_ct_status = ct_st
+                last_ct_check_ns = now_ns
+            }
+            last_ct_status
+        }
+
+        let (next_st, act) = step(st, cfg, now_ns, status)
+        st = next_st
+
+        if st.mode != prev_mode {
+            let p99 = tx_gap_p99_us(gaps)
+            log_transition(
+                opts.session_log,
+                prev_mode,
+                st.mode,
+                st.sent_total,
+                st.missed_deadlines,
+                send_errors,
+                gaps.long_gaps_gt5ms,
+                p99,
+                gaps.max_gap_us,
+            )?
+            if st.mode is .Pacing {
+                reset_gap_telemetry(mut gaps)
+                last_lock_check_ns = now_ns
+            }
+            prev_mode = st.mode
+        }
+
+        match act {
+            .SendNow => {
+                if cfg.payload_mode is .Stamped {
+                    encode_payload(mut payload_buf, PayloadMode.Stamped, st.seq, now_ns)
                 }
-            }
-        }
-        defer {
-            stop_poller.store(true, std.sync.Ordering.Release)
-            std.tasks.Task.join_ok(move poller)
-        }
-
-        let st = initial_state()
-        let prev_mode = st.mode
-        let send_errors: u64 = 0
-        let buf = std.bytes.Bytes.with_capacity(20)
-        let gaps = new_gap_telemetry()
-        let spin_ns = opts.spin_us * 1_000
-
-        loop (done: bool = false) {
-            if done {
-                break
-            }
-            let now_ns = std.sys.Clock.now()
-            let status = decode_poll_status(shared_status.load(std.sync.Ordering.Acquire))
-
-            let (next_st, act) = step(st, cfg, now_ns, status)
-            st = next_st
-
-            if st.mode != prev_mode {
-                let p99 = tx_gap_p99_us(gaps)
-                log_transition(
-                    opts.session_log,
-                    prev_mode,
-                    st.mode,
-                    st.sent_total,
-                    st.missed_deadlines,
-                    send_errors,
-                    gaps.long_gaps_gt5ms,
-                    p99,
-                    gaps.max_gap_us,
-                )?
+                let ok = send_connected(tx_fd, payload_buf.view_of())
+                if !ok {
+                    send_errors += 1
+                } else {
+                    record_tx_gap(mut gaps, now_ns)
+                }
+                if opts.max_packets > 0 && st.sent_total >= opts.max_packets {
+                    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+                    let p99 = tx_gap_p99_us(gaps)
+                    let summary = "$ts pacer: reached max_packets=${st.sent_total} missed=${st.missed_deadlines} send_errors=$send_errors long_gaps_gt5ms=${gaps.long_gaps_gt5ms} tx_gap_p99_us=$p99 tx_gap_max_us=${gaps.max_gap_us}\n"
+                    std.sys.Stdio.write_out(summary)?
+                    append_session_log(opts.session_log, summary)
+                    continue(true)
+                }
+            },
+            .Sleep(sleep_ns) => {
                 if st.mode is .Pacing {
-                    reset_gap_telemetry(mut gaps)
+                    wait_until_deadline_rt(st.next_send_ns, sleep_ns, spin_ns)
+                } else if st.mode is .Idle && bpf_fd is .Some(b_fd) {
+                    // Block in kernel poll(POLLIN, 2000ms): ~0.00% CPU idle, <0.1 ms wakeup!
+                    let _ = wait_bpf_ready(b_fd, IDLE_POLL_MS)
+                } else {
+                    sleep_for_ns_rt(IDLE_POLL_NS)
                 }
-                prev_mode = st.mode
-            }
-
-            match act {
-                .SendNow => {
-                    encode_payload(mut buf, cfg.payload_mode, st.seq, now_ns)
-                    let failed = try {
-                        let _ = std.sys.Net.send_to(fd, addr, buf.view_of())?
-                        false
-                    } catch {
-                        std.sys.IoError { .. } => true,
-                    }
-                    if failed {
-                        send_errors += 1
-                    } else {
-                        record_tx_gap(mut gaps, now_ns)
-                    }
-                    if opts.max_packets > 0 && st.sent_total >= opts.max_packets {
-                        let ts = std.time.format_rfc3339(std.sys.Clock.wall())
-                        let p99 = tx_gap_p99_us(gaps)
-                        let summary = "$ts pacer: reached max_packets=${st.sent_total} missed=${st.missed_deadlines} send_errors=$send_errors long_gaps_gt5ms=${gaps.long_gaps_gt5ms} tx_gap_p99_us=$p99 tx_gap_max_us=${gaps.max_gap_us}\n"
-                        std.sys.Stdio.write_out(summary)?
-                        append_session_log(opts.session_log, summary)
-                        continue(true)
-                    }
-                },
-                .Sleep(sleep_ns) => {
-                    if st.mode is .Pacing {
-                        wait_until_deadline(now_ns + sleep_ns, sleep_ns, spin_ns)
-                    } else {
-                        // Wake every 50 ms while idle/locked so atomic status changes engage fast.
-                        let chunk = if sleep_ns > 50_000_000 { 50_000_000 } else { sleep_ns }
-                        if chunk > 0 {
-                            std.sys.Clock.sleep(std.time.Duration { ns: chunk.to_i64() })
-                        }
-                    }
-                },
-            }
-            continue(false)
+            },
         }
+        continue(false)
     }
     0
 }
 
-priv fn wait_until_deadline(target_ns: u64, sleep_ns: u64, spin_ns: u64) needs { std.sys.Clock } {
-    if sleep_ns == 0 {
-        return
+priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.os.Libc } {
+    match opt {
+        .Some(fd) => std.os.close_quiet(move fd),
+        .None => (),
     }
-    if sleep_ns > spin_ns {
-        let coarse = sleep_ns - spin_ns
-        std.sys.Clock.sleep(std.time.Duration { ns: coarse.to_i64() })
-    }
-    if spin_ns > 0 {
-        while std.sys.Clock.now() < target_ns {
-        }
+}
+
+/// Sends one datagram on the connected UDP socket.
+/// Retries once immediately on `ECONNREFUSED` (asynchronous ICMP Port Unreachable clears
+/// `sk_err` on the first `send()` so the second call transmits cleanly).
+priv fn send_connected(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        let _ = std.os.send(fd, bytes)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ECONNREFUSED {
+                try {
+                    let _ = std.os.send(fd, bytes)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+            } else {
+                false
+            }
+        },
     }
 }
 
@@ -241,6 +336,23 @@ priv fn apply_dscp_cs1(fd: std.os.Fd, family: std.sys.IpFamily) -> bool needs { 
     } catch {
         std.os.Errno { .. } => false,
     }
+}
+
+priv fn is_lockfile_present(lock_file: str) -> bool needs { std.sys.Fs } {
+    if lock_file.is_empty() {
+        return false
+    }
+    try { std.sys.Fs.exists(lock_file)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn alloc_zeroed_buf(cap: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(cap)
+    for _i in 0..cap {
+        v.push(0)
+    }
+    v
 }
 
 priv fn resolve_conntrack_timeouts(opts: CliOptions) -> ConntrackTimeouts needs { std.sys.Fs } {
@@ -275,47 +387,45 @@ priv fn read_sysctl_u64(path: str, fallback: u64) -> u64 needs { std.sys.Fs } {
     if parsed == 0 { fallback } else { parsed }
 }
 
-priv fn read_file_into(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
-    buf.clear()
+/// Reads `/proc/net/nf_conntrack` into a single pre-allocated 256 KiB buffer with zero allocs.
+priv fn read_conntrack_into(path: str, mut buf: Vec<u8>) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let cap = buf.len()
+    if cap == 0 {
+        return 0
+    }
     let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
-        std.sys.IoError { .. } => return false,
+        std.sys.IoError { .. } => return 0,
     }
     defer std.sys.Fs.close_quiet(move fd)
-    loop {
-        let got = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
-            std.sys.IoError { .. } => return false,
+    let total: u64 = 0
+    while total < cap {
+        let tail = buf.items.slice_mut(total, cap)
+        let got = try { std.os.read(fd, mut tail)? } catch {
+            std.os.Errno { .. } => return total,
         }
         if got == 0 {
             break
         }
+        total += got
     }
-    true
+    total
 }
 
-priv fn poll_host_status(
-    lock_file: str,
+priv fn scan_conntrack_once(
     conntrack_path: str,
     gaming_ip: [u8],
     ranges: [PortRange],
     timeouts: ConntrackTimeouts,
-    force_on: bool,
-    mut buf: std.bytes.Bytes,
+    mut buf: Vec<u8>,
     prev_packets_sum: u64,
     had_prev: bool,
-) -> (PollStatus, u64, bool) needs { std.sys.Fs } {
-    if !lock_file.is_empty() {
-        let locked = try { std.sys.Fs.exists(lock_file)? } catch { std.sys.IoError { .. } => false }
-        if locked {
-            return (PollStatus.LockedOut, 0, false)
-        }
-    }
-    if force_on {
-        return (PollStatus.Cs2Active, 0, false)
-    }
-    if !read_file_into(conntrack_path, mut buf) {
+) -> (PollStatus, u64, bool) needs { std.sys.Fs, std.os.Libc } {
+    let n = read_conntrack_into(conntrack_path, mut buf)
+    if n == 0 {
         return (PollStatus.Cs2Idle, 0, false)
     }
-    let scan = conntrack_scan_bytes(buf.view_of(), gaming_ip, ranges, timeouts)
+    let data = buf.view_of()[0..n]
+    let scan = conntrack_scan_bytes(data, gaming_ip, ranges, timeouts)
     let active = conntrack_is_active(scan, prev_packets_sum, had_prev)
     let st = if active { PollStatus.Cs2Active } else { PollStatus.Cs2Idle }
     (st, scan.matched_packets_sum, scan.has_packet_counters && scan.matched_flows > 0)

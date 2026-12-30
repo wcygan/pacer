@@ -1,6 +1,15 @@
 Package {
     name: "pacer"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "pacer.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "clock_nanosleep",
+            "prctl",
+            "setpriority",
+            "setsockopt",
+            "recv",
+            "memchr",
+        ]
+    }
 }

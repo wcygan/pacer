@@ -4,6 +4,8 @@ pub struct CliOptions {
     pub target: str,
     pub gaming_ip: str,
     pub conntrack_path: str,
+    pub conntrack_explicit: bool,
+    pub detect_mode: DetectMode,
     pub lock_file: str,
     pub session_log: str,
     pub port_ranges: Vec<PortRange>,
@@ -32,7 +34,11 @@ pub fn usage_text() -> str {
 
     Options:
       --target <ip:port>          UDP discard/reflector destination (required)
-      --gaming-ip <ip>            Filter /proc/net/nf_conntrack to this source IP
+      --gaming-ip <ip>            Filter BPF / conntrack to this IPv4 source address
+      --detect <auto|bpf|conntrack>
+                                  Session detector backend (default: auto; tries Linux
+                                  AF_PACKET classic BPF unless --conntrack is passed,
+                                  falling back cleanly to adaptive conntrack)
       --ports <spec>              Comma-separated UDP ports/ranges
                                   (default: 27000-27500,20000-20999,4379-4380)
       --conntrack <path>          Conntrack file path (default: /proc/net/nf_conntrack)
@@ -46,7 +52,7 @@ pub fn usage_text() -> str {
       --udp-stream-timeout <sec>  Override nf_conntrack_udp_timeout_stream (0 = auto-read)
       --active-ttl-age <sec>      Max TTL countdown age to treat flow active (default: 2)
       --mode <zero|stamped>       18B zero or 20B stamped payload (default: zero)
-      --force                     Bypass conntrack and pace continuously
+      --force                     Bypass session detector and pace continuously
       --max-packets <u64>         Stop after N sent packets (0 = unlimited)
       -h, --help                  Show this help
     """
@@ -96,6 +102,8 @@ pub fn parse_args(args: Vec<str>) -> CliOptions fails { CliError } {
     let target = ""
     let gaming_ip = ""
     let conntrack_path = "/proc/net/nf_conntrack"
+    let conntrack_explicit = false
+    let detect_mode = DetectMode.Auto
     let lock_file = "/jffs/pacer-lock"
     let session_log = "/tmp/pacer-sessions.log"
     let port_ranges = default_port_ranges()
@@ -125,12 +133,25 @@ pub fn parse_args(args: Vec<str>) -> CliOptions fails { CliError } {
         } else if arg == "--gaming-ip" {
             gaming_ip = next_value(args, i, "--gaming-ip")?
             i += 2
+        } else if arg == "--detect" {
+            let raw = next_value(args, i, "--detect")?
+            if raw == "auto" {
+                detect_mode = DetectMode.Auto
+            } else if raw == "bpf" {
+                detect_mode = DetectMode.Bpf
+            } else if raw == "conntrack" {
+                detect_mode = DetectMode.Conntrack
+            } else {
+                fail CliError { message: "invalid --detect '$raw' (expected auto, bpf, or conntrack)" }
+            }
+            i += 2
         } else if arg == "--ports" {
             let raw = next_value(args, i, "--ports")?
             port_ranges = parse_port_spec(raw)?
             i += 2
         } else if arg == "--conntrack" {
             conntrack_path = next_value(args, i, "--conntrack")?
+            conntrack_explicit = true
             i += 2
         } else if arg == "--lock-file" {
             lock_file = next_value(args, i, "--lock-file")?
@@ -197,6 +218,8 @@ pub fn parse_args(args: Vec<str>) -> CliOptions fails { CliError } {
         target: target,
         gaming_ip: gaming_ip,
         conntrack_path: conntrack_path,
+        conntrack_explicit: conntrack_explicit,
+        detect_mode: detect_mode,
         lock_file: lock_file,
         session_log: session_log,
         port_ranges: port_ranges,

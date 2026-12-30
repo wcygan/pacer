@@ -1,5 +1,106 @@
 namespace pacer
 
+/// Pure-Blood classic BPF VM interpreter for unit-testing compiled `SockFilter` programs
+/// against real synthesized `AF_PACKET` `SOCK_DGRAM` `ETH_P_IP` (L3-offset-0) packets.
+priv fn eval_cbpf(prog: [SockFilter], pkt: [u8]) -> u32 {
+    let a: u32 = 0
+    let x: u32 = 0
+    let pc: u64 = 0
+    let n = prog.len()
+    while pc < n {
+        let ins = prog[pc]
+        let code = ins.code
+        let k = ins.k.to_u64()
+        if code == BPF_LD_B_ABS {
+            if k >= pkt.len() {
+                return 0
+            }
+            a = pkt[k].to_u32()
+            pc += 1
+        } else if code == BPF_LD_H_ABS {
+            if k + 2 > pkt.len() {
+                return 0
+            }
+            a = (pkt[k].to_u32() << 8) | pkt[k + 1].to_u32()
+            pc += 1
+        } else if code == BPF_LD_W_ABS {
+            if k + 4 > pkt.len() {
+                return 0
+            }
+            a = (pkt[k].to_u32() << 24) |
+                (pkt[k + 1].to_u32() << 16) |
+                (pkt[k + 2].to_u32() << 8) |
+                pkt[k + 3].to_u32()
+            pc += 1
+        } else if code == BPF_LDX_B_MSH {
+            if k >= pkt.len() {
+                return 0
+            }
+            x = (pkt[k] & 0x0f).to_u32() * 4
+            pc += 1
+        } else if code == BPF_LD_H_IND {
+            let off = x.to_u64() + k
+            if off + 2 > pkt.len() {
+                return 0
+            }
+            a = (pkt[off].to_u32() << 8) | pkt[off + 1].to_u32()
+            pc += 1
+        } else if code == BPF_ALU_AND_K {
+            a = a & ins.k
+            pc += 1
+        } else if code == BPF_JMP_JEQ_K {
+            let jump = if a == ins.k { ins.jt } else { ins.jf }
+            pc += 1 + jump.to_u64()
+        } else if code == BPF_JMP_JGT_K {
+            let jump = if a > ins.k { ins.jt } else { ins.jf }
+            pc += 1 + jump.to_u64()
+        } else if code == BPF_JMP_JGE_K {
+            let jump = if a >= ins.k { ins.jt } else { ins.jf }
+            pc += 1 + jump.to_u64()
+        } else if code == BPF_JMP_JSET_K {
+            let jump = if (a & ins.k) != 0 { ins.jt } else { ins.jf }
+            pc += 1 + jump.to_u64()
+        } else if code == BPF_RET_K {
+            return ins.k
+        } else {
+            return 0
+        }
+    }
+    0
+}
+
+/// Builds a minimal IPv4 + L4 packet starting at L3 offset 0 (matching `AF_PACKET` `SOCK_DGRAM`).
+priv fn make_ipv4_pkt(
+    ver: u8,
+    ihl_words: u8,
+    flags_frag: u16,
+    proto: u8,
+    src_ip: u32,
+    sport: u16,
+    dport: u16,
+) -> Vec<u8> {
+    let ihl_bytes = ihl_words.to_u64() * 4
+    let total = ihl_bytes + 8
+    let pkt = Vec.with_capacity<u8>(total)
+    for _i in 0..total {
+        pkt.push(0)
+    }
+    let s = pkt.items.slice_mut(0, total)
+    s[0] = ((ver & 0x0f) << 4) | (ihl_words & 0x0f)
+    s[6] = ((flags_frag >> 8) & 0xff).to_u8()
+    s[7] = (flags_frag & 0xff).to_u8()
+    s[9] = proto
+    s[12] = ((src_ip >> 24) & 0xff).to_u8()
+    s[13] = ((src_ip >> 16) & 0xff).to_u8()
+    s[14] = ((src_ip >> 8) & 0xff).to_u8()
+    s[15] = (src_ip & 0xff).to_u8()
+    s[ihl_bytes] = ((sport >> 8) & 0xff).to_u8()
+    s[ihl_bytes + 1] = (sport & 0xff).to_u8()
+    s[ihl_bytes + 2] = ((dport >> 8) & 0xff).to_u8()
+    s[ihl_bytes + 3] = (dport & 0xff).to_u8()
+    pkt
+}
+
 @budget(max_heap_allocs: 0)
 priv fn run_idle_pacing_idle_zero_alloc() {
     let cfg = default_config()
@@ -90,6 +191,125 @@ priv fn run_encode_zero_alloc(mut buf: std.bytes.Bytes) {
 test "encode_payload produces 18B zero and 20B stamped with zero allocs" {
     let buf = std.bytes.Bytes.with_capacity(20)
     run_encode_zero_alloc(mut buf)
+}
+
+test "BPF C ABI struct layouts match 64-bit Linux kernel" {
+    assert std.mem.size_of<SockFilter>() == 8
+    assert std.mem.align_of<SockFilter>() == 4
+    assert std.mem.size_of<SockFprog>() == 16
+    assert std.mem.align_of<SockFprog>() == 8
+}
+
+test "parse_ipv4_be decodes dotted IPv4 to big-endian u32 and rejects malformed input" {
+    assert parse_ipv4_be("127.0.0.1") == .Some(0x7f000001)
+    assert parse_ipv4_be("198.51.100.42") == .Some(0xc633642a)
+    assert parse_ipv4_be("0.0.0.0") == .Some(0)
+    assert parse_ipv4_be("255.255.255.255") == .Some(0xffffffff)
+
+    assert parse_ipv4_be("") == .None
+    assert parse_ipv4_be("198.51.100") == .None
+    assert parse_ipv4_be("198.51.100.256") == .None
+    assert parse_ipv4_be("198.51.100.1.2") == .None
+    assert parse_ipv4_be("198.51.abc.1") == .None
+    assert parse_ipv4_be("::1") == .None
+}
+
+test "build_cs2_bpf emits exact classic BPF instructions for default CS2 ranges" {
+    let ip: u32 = 0xc633642a // 198.51.100.42
+    let ranges = default_port_ranges()
+    let prog = build_cs2_bpf(ip, ranges.view_of())
+
+    // 11 header insns + 6 port insns (3 ranges x 2) + 2 return insns = 19 instructions
+    assert prog.len() == 19
+
+    // [0..3] IPv4 version == 4
+    assert prog[0] == SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 0 }
+    assert prog[1] == SockFilter { code: BPF_ALU_AND_K, jt: 0, jf: 0, k: 0xf0 }
+    assert prog[2] == SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 14, k: 0x40 }
+
+    // [3..5] IPv4 proto == 17 (UDP) at offset 9
+    assert prog[3] == SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 9 }
+    assert prog[4] == SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 12, k: 17 }
+
+    // [5..7] Fragment offset == 0 (offset 6, mask 0x1fff)
+    assert prog[5] == SockFilter { code: BPF_LD_H_ABS, jt: 0, jf: 0, k: 6 }
+    assert prog[6] == SockFilter { code: BPF_JMP_JSET_K, jt: 10, jf: 0, k: 0x1fff }
+
+    // [7..9] ip.src == 198.51.100.42 at offset 12
+    assert prog[7] == SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 12 }
+    assert prog[8] == SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 8, k: ip }
+
+    // [9..11] X = 4 * (pkt[0] & 0xf); A = UDP dport at [X + 2]
+    assert prog[9] == SockFilter { code: BPF_LDX_B_MSH, jt: 0, jf: 0, k: 0 }
+    assert prog[10] == SockFilter { code: BPF_LD_H_IND, jt: 0, jf: 0, k: 2 }
+
+    // [11..17] 3 inclusive ranges: 27000-27500, 20000-20999, 4379-4380
+    assert prog[11] == SockFilter { code: BPF_JMP_JGE_K, jt: 0, jf: 1, k: 27000 }
+    assert prog[12] == SockFilter { code: BPF_JMP_JGT_K, jt: 0, jf: 5, k: 27500 }
+    assert prog[13] == SockFilter { code: BPF_JMP_JGE_K, jt: 0, jf: 1, k: 20000 }
+    assert prog[14] == SockFilter { code: BPF_JMP_JGT_K, jt: 0, jf: 3, k: 20999 }
+    assert prog[15] == SockFilter { code: BPF_JMP_JGE_K, jt: 0, jf: 1, k: 4379 }
+    assert prog[16] == SockFilter { code: BPF_JMP_JGT_K, jt: 0, jf: 1, k: 4380 }
+
+    // [17..19] Reject (0) and Accept (snaplen = 1)
+    assert prog[17] == SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 0 }
+    assert prog[18] == SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 1 }
+}
+
+test "compiled CS2 BPF program filters real IPv4/UDP packets accurately including IP options and fragments" {
+    let ip: u32 = 0xc633642a // 198.51.100.42
+    let other_ip: u32 = 0xc6336463 // 198.51.100.99
+    let ranges = default_port_ranges()
+    let prog = build_cs2_bpf(ip, ranges.view_of())
+    let p = prog.view_of()
+
+    // Matching CS2 / FACEIT / SDR boundary ports -> snaplen 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 27000).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 27015).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 27500).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x0000, 17, ip, 51234, 20000).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x0000, 17, ip, 51234, 20999).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x2000, 17, ip, 51234, 4379).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x0000, 17, ip, 51234, 4380).view_of()) == 1
+
+    // Variable IPv4 header length (IHL=7 -> 28-byte IP header with options) via BPF_MSH
+    assert eval_cbpf(p, make_ipv4_pkt(4, 7, 0x4000, 17, ip, 51234, 20515).view_of()) == 1
+    assert eval_cbpf(p, make_ipv4_pkt(4, 7, 0x4000, 17, ip, 51234, 3478).view_of()) == 0
+
+    // Non-matching ports (including STUN 3478 and off-by-one boundaries) -> drop (0)
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 3478).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 26999).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 27501).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 19999).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 21000).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 4378).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, ip, 51234, 4381).view_of()) == 0
+
+    // Wrong source IP -> drop (0)
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 17, other_ip, 51234, 27015).view_of()) == 0
+
+    // Non-UDP protocol (TCP=6) -> drop (0)
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x4000, 6, ip, 51234, 27015).view_of()) == 0
+
+    // Non-initial IPv4 fragment (frag offset > 0) -> drop (0)
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x0001, 17, ip, 51234, 27015).view_of()) == 0
+    assert eval_cbpf(p, make_ipv4_pkt(4, 5, 0x2010, 17, ip, 51234, 27015).view_of()) == 0
+
+    // Non-IPv4 version nibble -> drop (0)
+    assert eval_cbpf(p, make_ipv4_pkt(6, 5, 0x0000, 17, ip, 51234, 27015).view_of()) == 0
+
+    // Wildcard source IP (gaming_ip_be == 0) + single-port range
+    let single: Vec<PortRange> = [PortRange { lo: 27015, hi: 27015 }]
+    let wild_prog = build_cs2_bpf(0, single.view_of())
+    assert wild_prog.len() == 12 // 9 hdr + 1 single port + 2 ret
+    assert eval_cbpf(wild_prog.view_of(), make_ipv4_pkt(4, 5, 0x0000, 17, other_ip, 40000, 27015).view_of()) == 1
+    assert eval_cbpf(wild_prog.view_of(), make_ipv4_pkt(4, 5, 0x0000, 17, other_ip, 40000, 27016).view_of()) == 0
+
+    // Empty ranges -> single RET 0
+    let empty: Vec<PortRange> = []
+    let drop_all = build_cs2_bpf(ip, empty.view_of())
+    assert drop_all.len() == 1
+    assert eval_cbpf(drop_all.view_of(), make_ipv4_pkt(4, 5, 0x0000, 17, ip, 51234, 27015).view_of()) == 0
 }
 
 @budget(max_heap_allocs: 0)
@@ -210,10 +430,16 @@ test "gap telemetry tracks tx_gap_p99_us and >5ms long gaps with zero heap alloc
     assert tx_gap_p99_us(g) == 0
 }
 
-test "cli parser accepts new flags, custom ports, and rejects unsafe values" {
+test "cli parser accepts --detect, custom ports, and rejects unsafe values" {
+    let def = parse_args(["--target", "127.0.0.1:54321"])?
+    assert def.detect_mode == DetectMode.Auto
+    assert !def.conntrack_explicit
+    assert def.spin_us == 0
+
     let ok = parse_args([
         "--target", "127.0.0.1:54321",
         "--gaming-ip", "192.168.50.100",
+        "--detect", "bpf",
         "--ports", "27000-27500,20015",
         "--mode", "stamped",
         "--interval-us", "2500",
@@ -224,12 +450,31 @@ test "cli parser accepts new flags, custom ports, and rejects unsafe values" {
     ])?
     assert ok.target == "127.0.0.1:54321"
     assert ok.gaming_ip == "192.168.50.100"
+    assert ok.detect_mode == DetectMode.Bpf
+    assert !ok.conntrack_explicit
     assert ok.port_ranges.len() == 2
     assert port_matches(20015, ok.port_ranges.view_of())
     assert !port_matches(3478, ok.port_ranges.view_of())
     assert ok.spin_us == 150
     assert ok.udp_stream_timeout_s == 120
     assert ok.session_log == "/tmp/test-pacer.log"
+
+    let ct = parse_args([
+        "--target", "127.0.0.1:54321",
+        "--detect", "conntrack",
+        "--conntrack", "/tmp/custom-conntrack",
+    ])?
+    assert ct.detect_mode == DetectMode.Conntrack
+    assert ct.conntrack_explicit
+    assert ct.conntrack_path == "/tmp/custom-conntrack"
+
+    let bad_detect = try {
+        let _ = parse_args(["--target", "127.0.0.1:54321", "--detect", "ebpf"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert bad_detect
 
     let bad_interval = try {
         let _ = parse_args(["--target", "127.0.0.1:54321", "--interval-us", "200"])?

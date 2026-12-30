@@ -1,0 +1,402 @@
+namespace pacer
+
+// Classic BPF (`<linux/filter.h>`) instruction opcodes.
+pub const BPF_LD_W_ABS: u16 = 0x20
+pub const BPF_LD_H_ABS: u16 = 0x28
+pub const BPF_LD_B_ABS: u16 = 0x30
+pub const BPF_LD_H_IND: u16 = 0x48
+pub const BPF_LDX_B_MSH: u16 = 0xb1
+pub const BPF_ALU_AND_K: u16 = 0x54
+pub const BPF_JMP_JEQ_K: u16 = 0x15
+pub const BPF_JMP_JGT_K: u16 = 0x25
+pub const BPF_JMP_JGE_K: u16 = 0x35
+pub const BPF_JMP_JSET_K: u16 = 0x45
+pub const BPF_RET_K: u16 = 0x06
+
+// Linux kernel ABI constants (aarch64 / x86_64).
+priv const LINUX_AF_PACKET: i32 = 17
+priv const LINUX_SOCK_DGRAM: i32 = 2
+priv const LINUX_SOCK_NONBLOCK: i32 = 0x800
+priv const LINUX_SOCK_CLOEXEC: i32 = 0x80000
+// htons(ETH_P_IP = 0x0800) on little-endian = 0x0008.
+priv const LINUX_ETH_P_IP_BE: i32 = 8
+priv const LINUX_SOL_SOCKET: i32 = 1
+priv const LINUX_SO_ATTACH_FILTER: i32 = 26
+priv const LINUX_MSG_DONTWAIT: i32 = 0x40
+priv const LINUX_CLOCK_MONOTONIC: i32 = 1
+priv const LINUX_TIMER_ABSTIME: i32 = 1
+priv const LINUX_PR_SET_TIMERSLACK: i32 = 29
+priv const LINUX_PRIO_PROCESS: i32 = 0
+priv const BPF_DRAIN_CAP: u64 = 4096
+
+/// Linux `struct sock_filter` (8 bytes, 4-byte aligned).
+@repr(C)
+@derive(std.Eq, Copy)
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Linux `struct sock_fprog` on 64-bit platforms (16 bytes, 8-byte aligned).
+@repr(C)
+@derive(Copy)
+pub struct SockFprog {
+    pub len: u16,
+    pub pad0: u16,
+    pub pad1: u32,
+    pub filter: u64,
+}
+
+/// Minimal Linux real-time, priority, and classic BPF FFI seam.
+@target(os: "linux")
+priv extern service LinuxRt {
+    fn clock_nanosleep(
+        clock_id: i32,
+        flags: i32,
+        req: std.os.Timespec,
+        rem: Option<std.ffi.MutPtr<std.os.Timespec>>,
+    ) -> i32 = "clock_nanosleep";
+
+    fn prctl(
+        option: i32,
+        ...arg2: u64,
+        arg3: u64,
+        arg4: u64,
+        arg5: u64,
+    ) -> i32 fails { std.os.Errno } = "prctl";
+
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32 fails { std.os.Errno } = "setpriority";
+
+    fn setsockopt_fprog(
+        fd: i32,
+        level: i32,
+        optname: i32,
+        optval: SockFprog,
+        optlen: u32,
+    ) -> i32 fails { std.os.Errno } = "setsockopt";
+
+    fn recv_flags(
+        fd: i32,
+        mut buf: [u8],
+        flags: i32,
+    ) -> i64 fails { std.os.Errno } = "recv";
+
+    fn filter_ptr(
+        @ptr buf: [SockFilter],
+        first_byte: i32,
+        n: std.ffi.CSize,
+    ) -> u64 = "memchr";
+}
+
+priv fn bpf_insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
+    SockFilter { code: code, jt: jt, jf: jf, k: k }
+}
+
+/// Parses a dotted IPv4 literal (`a.b.c.d`) into the host-order 32-bit value matching
+/// classic BPF `BPF_LD | BPF_W | BPF_ABS` (`(a << 24) | (b << 16) | (c << 8) | d`).
+/// Returns `.None` for empty or malformed input.
+pub fn parse_ipv4_be(ip: str) -> Option<u32> {
+    if ip.is_empty() {
+        return .None
+    }
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let oct_str = parts[i]
+        if oct_str.is_empty() || oct_str.len() > 3 {
+            return .None
+        }
+        let val = try { std.num.parse_u64(oct_str)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if val > 255 {
+            return .None
+        }
+        acc = (acc << 8) | val.to_u32()
+    }
+    .Some(acc)
+}
+
+/// Compiles an in-kernel classic BPF filter for `AF_PACKET` `SOCK_DGRAM` `ETH_P_IP` sockets.
+///
+/// Because `SOCK_DGRAM` strips the L2 Ethernet header, offset `0` is the start of the IPv4
+/// header:
+///   1. Verify IPv4 version nibble (`(pkt[0] & 0xf0) == 0x40`).
+///   2. Verify protocol at offset `9` is UDP (`17`).
+///   3. Reject non-initial IPv4 fragments (`(pkt[6..8] & 0x1fff) != 0`).
+///   4. If `gaming_ip_be != 0`, verify `ip.src` at offset `12` equals `gaming_ip_be`.
+///   5. Load IPv4 header length (`LDX 4*([0]&0xf)`) and UDP `dport` at `[X + 2]`.
+///   6. Match against each inclusive range in `ranges`; return `1` byte (`snaplen=1`) on
+///      match or `0` (kernel drop) otherwise.
+///
+/// Returns an empty `Vec` only if `ranges` is too large for 8-bit classic BPF jump offsets.
+pub fn build_cs2_bpf(gaming_ip_be: u32, ranges: [PortRange]) -> Vec<SockFilter> {
+    if ranges.len() == 0 {
+        return [bpf_insn(BPF_RET_K, 0, 0, 0)]
+    }
+
+    // Count port-check instructions up front so every forward jump offset is exact.
+    let port_insns: u64 = 0
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        port_insns += if r.lo == r.hi { 1 } else { 2 }
+    }
+
+    // Header checks:
+    //   ver(3) + proto(2) + frag(2) + optional src_ip(2) + ihl_and_dport(2)
+    let hdr_insns: u64 = if gaming_ip_be != 0 { 11 } else { 9 }
+    let reject_idx = hdr_insns + port_insns
+    let accept_idx = reject_idx + 1
+
+    // Guard classic BPF 8-bit relative jump range (`jt`/`jf` <= 255).
+    if accept_idx > 255 {
+        return []
+    }
+
+    let out = Vec.with_capacity<SockFilter>(accept_idx + 1)
+
+    // [0..3] IPv4 version == 4: (pkt[0] & 0xf0) == 0x40
+    out.push(bpf_insn(BPF_LD_B_ABS, 0, 0, 0))
+    out.push(bpf_insn(BPF_ALU_AND_K, 0, 0, 0xf0))
+    let jf_ver = (reject_idx - out.len() - 1).to_u8()
+    out.push(bpf_insn(BPF_JMP_JEQ_K, 0, jf_ver, 0x40))
+
+    // [3..5] IPv4 protocol == 17 (UDP) at offset 9
+    out.push(bpf_insn(BPF_LD_B_ABS, 0, 0, 9))
+    let jf_proto = (reject_idx - out.len() - 1).to_u8()
+    out.push(bpf_insn(BPF_JMP_JEQ_K, 0, jf_proto, 17))
+
+    // [5..7] Unfragmented / first fragment: (pkt[6..8] & 0x1fff) == 0
+    out.push(bpf_insn(BPF_LD_H_ABS, 0, 0, 6))
+    let jt_frag = (reject_idx - out.len() - 1).to_u8()
+    out.push(bpf_insn(BPF_JMP_JSET_K, jt_frag, 0, 0x1fff))
+
+    // Optional source IPv4 filter at offset 12
+    if gaming_ip_be != 0 {
+        out.push(bpf_insn(BPF_LD_W_ABS, 0, 0, 12))
+        let jf_ip = (reject_idx - out.len() - 1).to_u8()
+        out.push(bpf_insn(BPF_JMP_JEQ_K, 0, jf_ip, gaming_ip_be))
+    }
+
+    // X = 4 * (pkt[0] & 0xf); A = ntohs(pkt[X + 2 .. X + 4]) (UDP dport)
+    out.push(bpf_insn(BPF_LDX_B_MSH, 0, 0, 0))
+    out.push(bpf_insn(BPF_LD_H_IND, 0, 0, 2))
+
+    // Inclusive UDP destination port range checks
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        let lo = r.lo.to_u32()
+        let hi = r.hi.to_u32()
+        if lo == hi {
+            let jt_hit = (accept_idx - out.len() - 1).to_u8()
+            out.push(bpf_insn(BPF_JMP_JEQ_K, jt_hit, 0, lo))
+        } else {
+            out.push(bpf_insn(BPF_JMP_JGE_K, 0, 1, lo))
+            let jf_hit = (accept_idx - out.len() - 1).to_u8()
+            out.push(bpf_insn(BPF_JMP_JGT_K, 0, jf_hit, hi))
+        }
+    }
+
+    // Tail verdicts: reject (0 bytes) then accept (snaplen = 1 byte)
+    out.push(bpf_insn(BPF_RET_K, 0, 0, 0))
+    out.push(bpf_insn(BPF_RET_K, 0, 0, 1))
+    out
+}
+
+priv fn keep_filters(_v: Vec<SockFilter>) {}
+
+/// Best-effort Linux real-time tuning: `PR_SET_TIMERSLACK=1` (1 ns timer slack) and
+/// `setpriority(PRIO_PROCESS, 0, -10)`. Never fails if unprivileged or on non-Linux hosts.
+pub fn tune_linux_rt() -> (bool, bool) needs { LinuxRt } {
+    if !std.os.linux() {
+        return (false, false)
+    }
+    let slack_ok = try {
+        let _ = LinuxRt.prctl(LINUX_PR_SET_TIMERSLACK, 1, 0, 0, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let prio_ok = try {
+        let _ = LinuxRt.setpriority(LINUX_PRIO_PROCESS, 0, -10)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    (slack_ok, prio_ok)
+}
+
+/// Opens a non-blocking `AF_PACKET` `SOCK_DGRAM` `ETH_P_IP` socket with the compiled CS2
+/// classic BPF filter attached (`snaplen=1`), draining any pre-filter packets.
+/// Returns `.Err(errno)` on non-Linux hosts or when lacking `CAP_NET_RAW` / kernel support.
+pub fn open_cs2_bpf(gaming_ip_be: u32, ranges: [PortRange]) -> Result<std.os.Fd, i32> needs { std.os.Libc, LinuxRt } {
+    if !std.os.linux() {
+        return .Err(std.os.ENOSYS)
+    }
+    let filters = build_cs2_bpf(gaming_ip_be, ranges)
+    if filters.len() == 0 {
+        return .Err(std.os.EINVAL)
+    }
+    defer keep_filters(filters)
+
+    let raw_fd = try {
+        std.os.Libc.socket(
+            LINUX_AF_PACKET,
+            LINUX_SOCK_DGRAM | LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC,
+            LINUX_ETH_P_IP_BE,
+        )?
+    } catch {
+        std.os.Errno { code } => return .Err(code),
+    }
+    let fd = std.os.from_raw(raw_fd)
+
+    let first_byte = (filters[0].code & 0xff).to_i32()
+    let ptr = LinuxRt.filter_ptr(filters.view_of(), first_byte, std.ffi.CSize.from_u64(1))
+    let attach_err: i32 = if ptr == 0 {
+        std.os.EINVAL
+    } else {
+        let prog = SockFprog {
+            len: filters.len().to_u16(),
+            pad0: 0,
+            pad1: 0,
+            filter: ptr,
+        }
+        try {
+            let _ = LinuxRt.setsockopt_fprog(
+                raw_fd,
+                LINUX_SOL_SOCKET,
+                LINUX_SO_ATTACH_FILTER,
+                prog,
+                16,
+            )?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+
+    if attach_err != 0 {
+        std.os.close_quiet(move fd)
+        return .Err(attach_err)
+    }
+
+    // Drain any packets queued during the microsecond window before SO_ATTACH_FILTER took effect.
+    let _ = drain_bpf(fd)
+    .Ok(move fd)
+}
+
+/// Non-blocking drain of all queued 1-byte snapped packets on the BPF socket.
+/// Returns `true` if at least one matching packet arrived since the previous drain.
+pub fn drain_bpf(fd: std.os.Fd) -> bool needs { LinuxRt } {
+    if !std.os.linux() {
+        return false
+    }
+    let raw_fd = fd.borrow().raw_fd()
+    let scratch: [u8; 1] = [0u8; 1]
+    let saw_any = false
+    for _i in 0..BPF_DRAIN_CAP {
+        let got = try {
+            LinuxRt.recv_flags(raw_fd, mut scratch, LINUX_MSG_DONTWAIT)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                break
+            },
+        }
+        if got > 0 {
+            saw_any = true
+        } else {
+            break
+        }
+    }
+    saw_any
+}
+
+/// Blocks in kernel `poll(fd, POLLIN, timeout_ms)` with ~0.00% CPU until a matching CS2
+/// packet arrives or `timeout_ms` elapses (so the caller can re-check `--lock-file`).
+/// Does not consume the packet; the caller's next `drain_bpf(fd)` consumes and confirms it.
+pub fn wait_bpf_ready(fd: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    let nfds = std.ffi.CNfds.from_u64(1)
+    let ready = try {
+        std.os.Libc.poll(mut batch, nfds, timeout_ms)?
+    } catch {
+        std.os.Errno { .. } => 0i32,
+    }
+    ready > 0
+}
+
+/// Sleeps precisely until monotonic nanosecond deadline `target_ns` using Linux
+/// `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)`, with optional busy-spin tail.
+/// Falls back to `std.sys.Clock.sleep` on non-Linux hosts.
+pub fn wait_until_deadline_rt(target_ns: u64, sleep_ns: u64, spin_ns: u64) needs { std.sys.Clock, LinuxRt } {
+    if sleep_ns == 0 {
+        return
+    }
+    if std.os.linux() {
+        let coarse_target = if spin_ns > 0 && target_ns > spin_ns {
+            target_ns - spin_ns
+        } else {
+            target_ns
+        }
+        if sleep_ns > spin_ns {
+            sleep_abstime_linux(coarse_target)
+        }
+        if spin_ns > 0 {
+            while std.sys.Clock.now() < target_ns {
+            }
+        }
+    } else {
+        if sleep_ns > spin_ns {
+            let coarse = sleep_ns - spin_ns
+            std.sys.Clock.sleep(std.time.Duration { ns: coarse.to_i64() })
+        }
+        if spin_ns > 0 {
+            while std.sys.Clock.now() < target_ns {
+            }
+        }
+    }
+}
+
+/// Sleeps for `dur_ns` nanoseconds using Linux `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`
+/// or `std.sys.Clock.sleep` on non-Linux hosts.
+pub fn sleep_for_ns_rt(dur_ns: u64) needs { std.sys.Clock, LinuxRt } {
+    if dur_ns == 0 {
+        return
+    }
+    if std.os.linux() {
+        let target_ns = std.sys.Clock.now() + dur_ns
+        sleep_abstime_linux(target_ns)
+    } else {
+        std.sys.Clock.sleep(std.time.Duration { ns: dur_ns.to_i64() })
+    }
+}
+
+priv fn sleep_abstime_linux(target_ns: u64) needs { LinuxRt } {
+    if !std.os.linux() {
+        return
+    }
+    let ts = std.os.Timespec {
+        sec: (target_ns / 1_000_000_000).to_i64(),
+        nsec: (target_ns % 1_000_000_000).to_i64(),
+    }
+    loop {
+        let rc = LinuxRt.clock_nanosleep(
+            LINUX_CLOCK_MONOTONIC,
+            LINUX_TIMER_ABSTIME,
+            ts,
+            Option.None,
+        )
+        if rc != std.os.EINTR {
+            break
+        }
+    }
+}
