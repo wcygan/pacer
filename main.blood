@@ -1,0 +1,371 @@
+namespace pacer
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        try { run_cli()? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("pacer: I/O error on stdout")
+                1
+            },
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    std.os.Libc,
+} fails { std.sys.IoError } {
+    let args = std.os.args()
+    let opts = try { parse_args(args)? } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            std.sys.Stdio.eprintln("run with --help for usage")
+            return 2
+        },
+    }
+
+    if opts.show_help {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0
+    }
+
+    let addr = try { std.sys.SocketAddr.parse(opts.target)? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid --target address '${opts.target}' (expected ip:port)")
+            return 2
+        },
+    }
+
+    // Unconnected UDP socket avoids async ECONNREFUSED errors from stray ICMP Port Unreachable.
+    let family = match addr {
+        .V4 { .. } => std.sys.IpFamily.V4,
+        .V6 { .. } => std.sys.IpFamily.V6,
+    }
+    let fd = try { std.sys.Net.socket(family, std.sys.SockKind.Datagram)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to open UDP socket for ${opts.target}")
+            return 1
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let dscp_applied = apply_dscp_cs1(fd, family)
+    if !dscp_applied {
+        std.sys.Stdio.eprintln("pacer: warning: could not set DSCP CS1 (IP_TOS=0x20); continuing")
+    }
+
+    let timeouts = resolve_conntrack_timeouts(opts)
+    let cfg = default_config()
+    cfg.interval_ns = opts.interval_us * 1_000
+    cfg.idle_timeout_ns = opts.idle_ms * 1_000_000
+    cfg.payload_mode = opts.payload_mode
+    cfg.force_on = opts.force_on
+
+    let mode_label = match opts.payload_mode {
+        .Zero => "zero (18B)",
+        .Stamped => "stamped (20B)",
+    }
+    let dscp_label = if dscp_applied { "cs1(0x20)" } else { "default" }
+    std.sys.Stdio.write_out(
+        "pacer: target=${opts.target} interval=${opts.interval_us}us spin=${opts.spin_us}us mode=$mode_label dscp=$dscp_label udp_stream_ttl=${timeouts.udp_stream_timeout_s}s lock=${opts.lock_file} log=${opts.session_log}\n",
+    )?
+
+    // Synchronously compute initial poll status so startup state is deterministic at t=0.
+    let init_buf = std.bytes.Bytes.with_capacity(65536)
+    let gaming_ip_bytes = std.bytes.of_str(opts.gaming_ip)
+    let (init_status, init_pkts, init_had_pkts) = poll_host_status(
+        opts.lock_file,
+        opts.conntrack_path,
+        gaming_ip_bytes.view_of(),
+        opts.port_ranges.view_of(),
+        timeouts,
+        cfg.force_on,
+        mut init_buf,
+        0,
+        false,
+    )
+
+    let shared_status = std.sync.Atomic.new<u64>(encode_poll_status(init_status))
+    let stop_poller = std.sync.Atomic.new<bool>(false)
+
+    // Clone poll inputs for background poller thread so TX loop never touches /proc or allocates.
+    let p_lock = opts.lock_file.clone()
+    let p_ct = opts.conntrack_path.clone()
+    let p_ip = std.bytes.of_str(opts.gaming_ip)
+    let p_ranges = opts.port_ranges.clone()
+    let p_force = cfg.force_on
+
+    scope {
+        let poller = fork {
+            let poll_buf = std.bytes.Bytes.with_capacity(65536)
+            let prev_pkts = init_pkts
+            let had_pkts = init_had_pkts
+            let elapsed_ms: u64 = 0
+            while !stop_poller.load(std.sync.Ordering.Acquire) {
+                std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+                elapsed_ms += 50
+                if elapsed_ms >= 500 && !stop_poller.load(std.sync.Ordering.Acquire) {
+                    elapsed_ms = 0
+                    let (st_now, pkts_now, has_pkts_now) = poll_host_status(
+                        p_lock,
+                        p_ct,
+                        p_ip.view_of(),
+                        p_ranges.view_of(),
+                        timeouts,
+                        p_force,
+                        mut poll_buf,
+                        prev_pkts,
+                        had_pkts,
+                    )
+                    prev_pkts = pkts_now
+                    had_pkts = has_pkts_now
+                    shared_status.store(encode_poll_status(st_now), std.sync.Ordering.Release)
+                }
+            }
+        }
+        defer {
+            stop_poller.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move poller)
+        }
+
+        let st = initial_state()
+        let prev_mode = st.mode
+        let send_errors: u64 = 0
+        let buf = std.bytes.Bytes.with_capacity(20)
+        let gaps = new_gap_telemetry()
+        let spin_ns = opts.spin_us * 1_000
+
+        loop (done: bool = false) {
+            if done {
+                break
+            }
+            let now_ns = std.sys.Clock.now()
+            let status = decode_poll_status(shared_status.load(std.sync.Ordering.Acquire))
+
+            let (next_st, act) = step(st, cfg, now_ns, status)
+            st = next_st
+
+            if st.mode != prev_mode {
+                let p99 = tx_gap_p99_us(gaps)
+                log_transition(
+                    opts.session_log,
+                    prev_mode,
+                    st.mode,
+                    st.sent_total,
+                    st.missed_deadlines,
+                    send_errors,
+                    gaps.long_gaps_gt5ms,
+                    p99,
+                    gaps.max_gap_us,
+                )?
+                if st.mode is .Pacing {
+                    reset_gap_telemetry(mut gaps)
+                }
+                prev_mode = st.mode
+            }
+
+            match act {
+                .SendNow => {
+                    encode_payload(mut buf, cfg.payload_mode, st.seq, now_ns)
+                    let failed = try {
+                        let _ = std.sys.Net.send_to(fd, addr, buf.view_of())?
+                        false
+                    } catch {
+                        std.sys.IoError { .. } => true,
+                    }
+                    if failed {
+                        send_errors += 1
+                    } else {
+                        record_tx_gap(mut gaps, now_ns)
+                    }
+                    if opts.max_packets > 0 && st.sent_total >= opts.max_packets {
+                        let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+                        let p99 = tx_gap_p99_us(gaps)
+                        let summary = "$ts pacer: reached max_packets=${st.sent_total} missed=${st.missed_deadlines} send_errors=$send_errors long_gaps_gt5ms=${gaps.long_gaps_gt5ms} tx_gap_p99_us=$p99 tx_gap_max_us=${gaps.max_gap_us}\n"
+                        std.sys.Stdio.write_out(summary)?
+                        append_session_log(opts.session_log, summary)
+                        continue(true)
+                    }
+                },
+                .Sleep(sleep_ns) => {
+                    if st.mode is .Pacing {
+                        wait_until_deadline(now_ns + sleep_ns, sleep_ns, spin_ns)
+                    } else {
+                        // Wake every 50 ms while idle/locked so atomic status changes engage fast.
+                        let chunk = if sleep_ns > 50_000_000 { 50_000_000 } else { sleep_ns }
+                        if chunk > 0 {
+                            std.sys.Clock.sleep(std.time.Duration { ns: chunk.to_i64() })
+                        }
+                    }
+                },
+            }
+            continue(false)
+        }
+    }
+    0
+}
+
+priv fn wait_until_deadline(target_ns: u64, sleep_ns: u64, spin_ns: u64) needs { std.sys.Clock } {
+    if sleep_ns == 0 {
+        return
+    }
+    if sleep_ns > spin_ns {
+        let coarse = sleep_ns - spin_ns
+        std.sys.Clock.sleep(std.time.Duration { ns: coarse.to_i64() })
+    }
+    if spin_ns > 0 {
+        while std.sys.Clock.now() < target_ns {
+        }
+    }
+}
+
+priv fn apply_dscp_cs1(fd: std.os.Fd, family: std.sys.IpFamily) -> bool needs { std.os.Libc } {
+    let (level, opt_name) = match family {
+        .V4 => {
+            let ip_tos: i32 = if std.os.macos() { 3 } else { 1 }
+            (0i32, ip_tos)
+        },
+        .V6 => {
+            let ipv6_tclass: i32 = if std.os.macos() { 36 } else { 67 }
+            (std.os.IPPROTO_IPV6, ipv6_tclass)
+        },
+    }
+    try {
+        std.os.set_option(fd, level, opt_name, DSCP_CS1_TOS)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn resolve_conntrack_timeouts(opts: CliOptions) -> ConntrackTimeouts needs { std.sys.Fs } {
+    let d = default_conntrack_timeouts()
+    let udp_s = if opts.udp_timeout_s > 0 {
+        opts.udp_timeout_s
+    } else {
+        read_sysctl_u64("/proc/sys/net/netfilter/nf_conntrack_udp_timeout", d.udp_timeout_s)
+    }
+    let stream_s = if opts.udp_stream_timeout_s > 0 {
+        opts.udp_stream_timeout_s
+    } else {
+        read_sysctl_u64("/proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream", d.udp_stream_timeout_s)
+    }
+    ConntrackTimeouts {
+        udp_timeout_s: udp_s,
+        udp_stream_timeout_s: stream_s,
+        max_active_age_s: opts.active_ttl_age_s,
+    }
+}
+
+priv fn read_sysctl_u64(path: str, fallback: u64) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return fallback,
+        std.Malformed { .. } => return fallback,
+    }
+    let trimmed = text.trim()
+    let parsed = try { std.num.parse_u64(trimmed)? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+    if parsed == 0 { fallback } else { parsed }
+}
+
+priv fn read_file_into(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let got = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if got == 0 {
+            break
+        }
+    }
+    true
+}
+
+priv fn poll_host_status(
+    lock_file: str,
+    conntrack_path: str,
+    gaming_ip: [u8],
+    ranges: [PortRange],
+    timeouts: ConntrackTimeouts,
+    force_on: bool,
+    mut buf: std.bytes.Bytes,
+    prev_packets_sum: u64,
+    had_prev: bool,
+) -> (PollStatus, u64, bool) needs { std.sys.Fs } {
+    if !lock_file.is_empty() {
+        let locked = try { std.sys.Fs.exists(lock_file)? } catch { std.sys.IoError { .. } => false }
+        if locked {
+            return (PollStatus.LockedOut, 0, false)
+        }
+    }
+    if force_on {
+        return (PollStatus.Cs2Active, 0, false)
+    }
+    if !read_file_into(conntrack_path, mut buf) {
+        return (PollStatus.Cs2Idle, 0, false)
+    }
+    let scan = conntrack_scan_bytes(buf.view_of(), gaming_ip, ranges, timeouts)
+    let active = conntrack_is_active(scan, prev_packets_sum, had_prev)
+    let st = if active { PollStatus.Cs2Active } else { PollStatus.Cs2Idle }
+    (st, scan.matched_packets_sum, scan.has_packet_counters && scan.matched_flows > 0)
+}
+
+priv fn mode_name(m: Mode) -> str {
+    match m {
+        .Idle => "idle",
+        .Pacing => "pacing",
+        .LockedOut => "locked_out",
+    }
+}
+
+priv fn log_transition(
+    session_log: str,
+    from: Mode,
+    to: Mode,
+    sent: u64,
+    missed: u64,
+    send_errors: u64,
+    long_gaps_gt5ms: u64,
+    p99_us: u64,
+    max_us: u64,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let a = mode_name(from)
+    let b = mode_name(to)
+    let line = "$ts pacer: $a -> $b (sent=$sent missed=$missed send_errors=$send_errors long_gaps_gt5ms=$long_gaps_gt5ms tx_gap_p99_us=$p99_us tx_gap_max_us=$max_us)\n"
+    std.sys.Stdio.write_out(line)?
+    append_session_log(session_log, line)
+}
+
+priv fn append_session_log(session_log: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if session_log.is_empty() {
+        return
+    }
+    let fd = try { std.sys.Fs.open(session_log, std.sys.OpenHow.Append)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("pacer: warning: could not open session log $session_log")
+            return
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ok = try {
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("pacer: warning: failed to append to session log $session_log")
+    }
+}

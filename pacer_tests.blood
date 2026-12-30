@@ -1,0 +1,249 @@
+namespace pacer
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_pacing_idle_zero_alloc() {
+    let cfg = default_config()
+    let st = initial_state()
+
+    // Stays idle when CS2 is inactive
+    let (st1, a1) = step(st, cfg, 1_000_000_000, PollStatus.Cs2Idle)
+    assert st1.mode == Mode.Idle
+    assert a1 == Action.Sleep(cfg.poll_interval_ns)
+
+    // Immediately enters pacing and sends when CS2 becomes active
+    let (st2, a2) = step(st1, cfg, 2_000_000_000, PollStatus.Cs2Active)
+    assert st2.mode == Mode.Pacing
+    assert a2 == Action.SendNow
+    assert st2.seq == 1
+    assert st2.sent_total == 1
+
+    // Sleeps for remaining interval until next tick
+    let (st3, a3) = step(st2, cfg, 2_001_000_000, PollStatus.Cs2Active)
+    assert a3 == Action.Sleep(1_500_000)
+
+    // Fires again on next 2.5 ms boundary
+    let (st4, a4) = step(st3, cfg, 2_002_500_000, PollStatus.Cs2Active)
+    assert a4 == Action.SendNow
+    assert st4.seq == 2
+
+    // Returns to idle after 5 s of no CS2 activity
+    let (st5, a5) = step(st4, cfg, 7_002_500_000, PollStatus.Cs2Idle)
+    assert st5.mode == Mode.Idle
+    assert a5 == Action.Sleep(cfg.poll_interval_ns)
+}
+
+test "state machine transitions idle -> pacing -> idle with zero heap allocs" {
+    run_idle_pacing_idle_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_lockfile_zero_alloc() {
+    let cfg = default_config()
+    cfg.force_on = true
+    let st = initial_state()
+    let (st1, a1) = step(st, cfg, 1_000_000_000, PollStatus.LockedOut)
+    assert st1.mode == Mode.LockedOut
+    assert a1 == Action.Sleep(cfg.poll_interval_ns)
+    assert st1.sent_total == 0
+
+    // Unlocks cleanly once lockfile disappears
+    let (st2, a2) = step(st1, cfg, 1_500_000_000, PollStatus.Cs2Idle)
+    assert st2.mode == Mode.Pacing
+    assert a2 == Action.SendNow
+    assert st2.sent_total == 1
+}
+
+test "pause lockfile blocks sending even when force_on is true" {
+    run_lockfile_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_overrun_zero_alloc() {
+    let cfg = default_config()
+    let st = initial_state()
+    let (st1, _) = step(st, cfg, 1_000_000_000, PollStatus.Cs2Active)
+    // Jump 20 ms forward (missed ~7 intervals)
+    let (st2, a2) = step(st1, cfg, 1_020_000_000, PollStatus.Cs2Active)
+    assert a2 == Action.SendNow
+    assert st2.missed_deadlines == 1
+    assert st2.next_send_ns == 1_022_500_000
+}
+
+test "scheduler overrun increments missed_deadlines without burst-flooding" {
+    run_overrun_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_encode_zero_alloc(mut buf: std.bytes.Bytes) {
+    encode_payload(mut buf, PayloadMode.Zero, 42, 999)
+    assert buf.len() == 18
+
+    encode_payload(mut buf, PayloadMode.Stamped, 42, 999)
+    assert buf.len() == 20
+    let v = buf.view_of()
+    assert v[0] == 83
+    assert v[1] == 80
+    assert v[2] == 82
+    assert v[3] == 75
+}
+
+test "encode_payload produces 18B zero and 20B stamped with zero allocs" {
+    let buf = std.bytes.Bytes.with_capacity(20)
+    run_encode_zero_alloc(mut buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_conntrack_scan_zero_alloc(
+    data: [u8],
+    gaming_ip: [u8],
+    ranges: [PortRange],
+    timeouts: ConntrackTimeouts,
+) -> ConntrackScan {
+    conntrack_scan_bytes(data, gaming_ip, ranges, timeouts)
+}
+
+test "conntrack byte scanner rejects STUN 3478 and handles ASSURED TTL countdown with zero allocs" {
+    let ranges = default_port_ranges()
+    let timeouts = ConntrackTimeouts {
+        udp_timeout_s: 30,
+        udp_stream_timeout_s: 180,
+        max_active_age_s: 2,
+    }
+    let ip = std.bytes.of_str("192.168.50.100")
+
+    // Active CS2 [ASSURED] flow: TTL=179 (age 1s <= 2s) -> active
+    let active_line = std.bytes.of_str(
+        "ipv4     2 udp      17 179 src=192.168.50.100 dst=162.254.193.7 sport=51234 dport=27015 src=162.254.193.7 dst=192.168.50.100 sport=27015 dport=51234 [ASSURED] mark=0 use=2\n",
+    )
+    let s1 = run_conntrack_scan_zero_alloc(active_line.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    assert s1.matched_flows == 1
+    assert s1.active_by_ttl
+    assert conntrack_is_active(s1, 0, false)
+
+    // Lingering CS2 [ASSURED] flow after match ends: TTL=174 (age 6s > 2s) -> idle!
+    let stale_line = std.bytes.of_str(
+        "ipv4     2 udp      17 174 src=192.168.50.100 dst=162.254.193.7 sport=51234 dport=27015 src=162.254.193.7 dst=192.168.50.100 sport=27015 dport=51234 [ASSURED] mark=0 use=2\n",
+    )
+    let s2 = run_conntrack_scan_zero_alloc(stale_line.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    assert s2.matched_flows == 1
+    assert !s2.active_by_ttl
+    assert !conntrack_is_active(s2, 0, false)
+
+    // Generic STUN 3478 (Discord/Tailscale/WebRTC) must NEVER trigger pacing
+    let stun_line = std.bytes.of_str(
+        "ipv4 2 udp 17 180 src=192.168.50.100 dst=1.2.3.4 sport=50000 dport=3478 src=1.2.3.4 dst=192.168.50.100 sport=3478 dport=50000 [ASSURED]\n",
+    )
+    let s3 = run_conntrack_scan_zero_alloc(stun_line.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    assert s3.matched_flows == 0
+    assert !conntrack_is_active(s3, 0, false)
+
+    // FACEIT high UDP port (20515) & extended 27400 must match
+    let faceit_line = std.bytes.of_str(
+        "ipv4 2 udp 17 178 src=192.168.50.100 dst=198.51.100.9 sport=51111 dport=20515 src=198.51.100.9 dst=192.168.50.100 sport=20515 dport=51111 [ASSURED]\n",
+    )
+    let s4 = run_conntrack_scan_zero_alloc(faceit_line.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    assert s4.matched_flows == 1
+    assert s4.active_by_ttl
+
+    // Wrong source IP must not match even if reply tuple has gaming IP
+    let wrong_ip = std.bytes.of_str("192.168.50.200")
+    let s5 = run_conntrack_scan_zero_alloc(active_line.view_of(), wrong_ip.view_of(), ranges.view_of(), timeouts)
+    assert s5.matched_flows == 0
+
+    // TCP on port 27015 must not match
+    let tcp_line = std.bytes.of_str(
+        "ipv4 2 tcp 6 299 ESTABLISHED src=192.168.50.100 dst=162.254.193.7 sport=51234 dport=27015\n",
+    )
+    let s6 = run_conntrack_scan_zero_alloc(tcp_line.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    assert s6.matched_flows == 0
+}
+
+test "conntrack packet-counter delta catches active flow even if configured timeout is mismatched" {
+    let ranges = default_port_ranges()
+    let timeouts = ConntrackTimeouts {
+        udp_timeout_s: 30,
+        udp_stream_timeout_s: 180,
+        max_active_age_s: 2,
+    }
+    let ip = std.bytes.of_str("192.168.50.100")
+
+    let poll1 = std.bytes.of_str(
+        "ipv4 2 udp 17 119 src=192.168.50.100 dst=162.254.193.7 sport=51234 dport=27015 packets=100 bytes=12000 src=162.254.193.7 dst=192.168.50.100 sport=27015 dport=51234 packets=100 bytes=12000 [ASSURED]\n",
+    )
+    let poll2 = std.bytes.of_str(
+        "ipv4 2 udp 17 119 src=192.168.50.100 dst=162.254.193.7 sport=51234 dport=27015 packets=132 bytes=15840 src=162.254.193.7 dst=192.168.50.100 sport=27015 dport=51234 packets=132 bytes=15840 [ASSURED]\n",
+    )
+    let s1 = conntrack_scan_bytes(poll1.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    let s2 = conntrack_scan_bytes(poll2.view_of(), ip.view_of(), ranges.view_of(), timeouts)
+    assert s1.has_packet_counters
+    assert s1.matched_packets_sum == 100
+    assert s2.matched_packets_sum == 132
+    assert conntrack_is_active(s2, s1.matched_packets_sum, true)
+    assert !conntrack_is_active(s2, s2.matched_packets_sum, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_gap_telemetry_zero_alloc(mut g: GapTelemetry) {
+    let t: u64 = 1_000_000_000
+    record_tx_gap(mut g, t)
+    for _i in 0..99 {
+        t += 2_500_000
+        record_tx_gap(mut g, t)
+    }
+    // 100th gap: 6.2 ms (>5 ms long gap)
+    t += 6_200_000
+    record_tx_gap(mut g, t)
+}
+
+test "gap telemetry tracks tx_gap_p99_us and >5ms long gaps with zero heap allocs" {
+    let g = new_gap_telemetry()
+    run_gap_telemetry_zero_alloc(mut g)
+    assert g.samples == 100
+    assert g.long_gaps_gt5ms == 1
+    assert g.max_gap_us == 6200
+    // 99th sample out of 100 sits in 2500..2600 us bucket
+    assert tx_gap_p99_us(g) == 2600
+
+    reset_gap_telemetry(mut g)
+    assert g.samples == 0
+    assert g.long_gaps_gt5ms == 0
+    assert tx_gap_p99_us(g) == 0
+}
+
+test "cli parser accepts new flags, custom ports, and rejects unsafe values" {
+    let ok = parse_args([
+        "--target", "127.0.0.1:54321",
+        "--gaming-ip", "192.168.50.100",
+        "--ports", "27000-27500,20015",
+        "--mode", "stamped",
+        "--interval-us", "2500",
+        "--spin-us", "150",
+        "--session-log", "/tmp/test-pacer.log",
+        "--udp-stream-timeout", "120",
+        "--max-packets", "10",
+    ])?
+    assert ok.target == "127.0.0.1:54321"
+    assert ok.gaming_ip == "192.168.50.100"
+    assert ok.port_ranges.len() == 2
+    assert port_matches(20015, ok.port_ranges.view_of())
+    assert !port_matches(3478, ok.port_ranges.view_of())
+    assert ok.spin_us == 150
+    assert ok.udp_stream_timeout_s == 120
+    assert ok.session_log == "/tmp/test-pacer.log"
+
+    let bad_interval = try {
+        let _ = parse_args(["--target", "127.0.0.1:54321", "--interval-us", "200"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert bad_interval
+
+    let bad_spin = try {
+        let _ = parse_args(["--target", "127.0.0.1:54321", "--interval-us", "2000", "--spin-us", "2000"])?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert bad_spin
+}

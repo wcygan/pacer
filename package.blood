@@ -1,0 +1,6 @@
+Package {
+    name: "pacer"
+    version: "0.2.0"
+    entry: "pacer.main"
+    ffi: Ffi {}
+}

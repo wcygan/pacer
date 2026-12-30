@@ -1,0 +1,558 @@
+namespace pacer
+
+/// Wire payload format for dummy pacing packets.
+@derive(std.Eq, Copy)
+pub enum PayloadMode {
+    /// 18-byte zero payload (64 B Ethernet / 75 B DOCSIS MAC frame).
+    Zero,
+    /// 20-byte stamped payload: "SPRK" (4 B) + seq (8 B BE) + tx_ns (8 B BE).
+    Stamped,
+}
+
+/// Inclusive UDP destination port range matched in `/proc/net/nf_conntrack`.
+@derive(std.Eq, Copy)
+pub struct PortRange {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// Kernel conntrack UDP timeout parameters used to detect active vs. lingering flows.
+@derive(std.Eq, Copy)
+pub struct ConntrackTimeouts {
+    /// `/proc/sys/net/netfilter/nf_conntrack_udp_timeout` (typically 30 s).
+    pub udp_timeout_s: u64,
+    /// `/proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream` (120–180 s).
+    pub udp_stream_timeout_s: u64,
+    /// Maximum seconds since last kernel TTL refresh to consider a flow actively transmitting.
+    pub max_active_age_s: u64,
+}
+
+/// Result of one zero-allocation pass over `/proc/net/nf_conntrack` bytes.
+@derive(std.Eq, Copy)
+pub struct ConntrackScan {
+    pub active_by_ttl: bool,
+    pub matched_flows: u64,
+    pub matched_packets_sum: u64,
+    pub has_packet_counters: bool,
+}
+
+/// Runtime pacing configuration (all durations in nanoseconds).
+@derive(Copy)
+pub struct Config {
+    pub interval_ns: u64,
+    pub idle_timeout_ns: u64,
+    pub poll_interval_ns: u64,
+    pub payload_mode: PayloadMode,
+    pub force_on: bool,
+}
+
+/// Current state of the pacer state machine.
+@derive(std.Eq, Copy)
+pub enum Mode {
+    Idle,
+    Pacing,
+    LockedOut,
+}
+
+/// Mutable state advanced by `step`.
+@derive(Copy)
+pub struct PacerState {
+    pub mode: Mode,
+    pub last_cs2_seen_ns: u64,
+    pub next_send_ns: u64,
+    pub last_poll_ns: u64,
+    pub seq: u64,
+    pub sent_total: u64,
+    pub missed_deadlines: u64,
+}
+
+/// Next action requested by the pure state machine.
+@derive(std.Eq, Copy)
+pub enum Action {
+    Sleep(u64),
+    SendNow,
+}
+
+/// Observed host status from the periodic lockfile + conntrack poll.
+@derive(std.Eq, Copy)
+pub enum PollStatus {
+    LockedOut,
+    Cs2Active,
+    Cs2Idle,
+}
+
+/// Fixed-size zero-allocation TX inter-packet gap telemetry.
+/// Bucket `i` (`0..255`) counts gaps in `[i*100, (i+1)*100) us`; bucket `255` is `>=25,500 us`.
+pub struct GapTelemetry {
+    pub buckets: Vec<u64>,
+    pub samples: u64,
+    pub long_gaps_gt5ms: u64,
+    pub max_gap_us: u64,
+    pub last_send_ns: u64,
+}
+
+pub const POLL_CODE_IDLE: u64 = 0
+pub const POLL_CODE_ACTIVE: u64 = 1
+pub const POLL_CODE_LOCKED: u64 = 2
+
+pub const DSCP_CS1_TOS: i32 = 32 // 0x20 = DSCP CS1 (Bulk)
+
+pub fn encode_poll_status(s: PollStatus) -> u64 {
+    match s {
+        .Cs2Idle => POLL_CODE_IDLE,
+        .Cs2Active => POLL_CODE_ACTIVE,
+        .LockedOut => POLL_CODE_LOCKED,
+    }
+}
+
+pub fn decode_poll_status(code: u64) -> PollStatus {
+    if code == POLL_CODE_LOCKED {
+        PollStatus.LockedOut
+    } else if code == POLL_CODE_ACTIVE {
+        PollStatus.Cs2Active
+    } else {
+        PollStatus.Cs2Idle
+    }
+}
+
+pub fn default_config() -> Config {
+    Config {
+        interval_ns: 2_500_000,
+        idle_timeout_ns: 5_000_000_000,
+        poll_interval_ns: 500_000_000,
+        payload_mode: PayloadMode.Zero,
+        force_on: false,
+    }
+}
+
+pub fn default_conntrack_timeouts() -> ConntrackTimeouts {
+    ConntrackTimeouts {
+        udp_timeout_s: 30,
+        udp_stream_timeout_s: 180,
+        max_active_age_s: 2,
+    }
+}
+
+/// Default Valve CS2 / Steam Datagram Relay / FACEIT UDP ranges.
+/// Explicitly excludes generic STUN port 3478 (Discord/Tailscale/WebRTC false positives).
+pub fn default_port_ranges() -> Vec<PortRange> {
+    [
+        PortRange { lo: 27000, hi: 27500 },
+        PortRange { lo: 20000, hi: 20999 },
+        PortRange { lo: 4379, hi: 4380 },
+    ]
+}
+
+pub fn initial_state() -> PacerState {
+    PacerState {
+        mode: Mode.Idle,
+        last_cs2_seen_ns: 0,
+        next_send_ns: 0,
+        last_poll_ns: 0,
+        seq: 0,
+        sent_total: 0,
+        missed_deadlines: 0,
+    }
+}
+
+pub fn new_gap_telemetry() -> GapTelemetry {
+    let buckets = Vec.with_capacity<u64>(256)
+    for _i in 0..256 {
+        buckets.push(0)
+    }
+    GapTelemetry {
+        buckets: buckets,
+        samples: 0,
+        long_gaps_gt5ms: 0,
+        max_gap_us: 0,
+        last_send_ns: 0,
+    }
+}
+
+/// Resets per-session gap telemetry in place with zero heap allocations.
+pub fn reset_gap_telemetry(mut t: GapTelemetry) {
+    let n = t.buckets.len()
+    let slice = t.buckets.items.slice_mut(0, n)
+    for i in 0..n {
+        slice[i] = 0
+    }
+    t.samples = 0
+    t.long_gaps_gt5ms = 0
+    t.max_gap_us = 0
+    t.last_send_ns = 0
+}
+
+/// Records one packet send timestamp into the fixed-bucket histogram with zero heap allocations.
+pub fn record_tx_gap(mut t: GapTelemetry, now_ns: u64) {
+    if t.last_send_ns > 0 && now_ns >= t.last_send_ns {
+        let gap_ns = now_ns - t.last_send_ns
+        let gap_us = gap_ns / 1_000
+        t.samples += 1
+        if gap_ns > 5_000_000 {
+            t.long_gaps_gt5ms += 1
+        }
+        if gap_us > t.max_gap_us {
+            t.max_gap_us = gap_us
+        }
+        let idx = gap_us / 100
+        let clamped = if idx >= 255 { 255 } else { idx }
+        if clamped < t.buckets.len() {
+            let slice = t.buckets.items.slice_mut(0, t.buckets.len())
+            slice[clamped] = slice[clamped] + 1
+        }
+    }
+    t.last_send_ns = now_ns
+}
+
+/// Returns the 99th-percentile inter-packet TX gap in microseconds (100 us bucket upper bound,
+/// clamped to `max_gap_us`). Returns 0 when no inter-packet gaps have been recorded.
+pub fn tx_gap_p99_us(t: GapTelemetry) -> u64 {
+    if t.samples == 0 {
+        return 0
+    }
+    let target = (t.samples * 99 + 99) / 100
+    let seen: u64 = 0
+    let n = t.buckets.len()
+    for i in 0..n {
+        seen += t.buckets[i]
+        if seen >= target {
+            if i == 255 {
+                return t.max_gap_us
+            }
+            let upper = (i + 1) * 100
+            return if upper > t.max_gap_us { t.max_gap_us } else { upper }
+        }
+    }
+    t.max_gap_us
+}
+
+/// Returns true when enough time has elapsed to re-check lockfile and conntrack.
+pub fn should_poll(st: PacerState, cfg: Config, now_ns: u64) -> bool {
+    if st.last_poll_ns == 0 {
+        return true
+    }
+    now_ns >= st.last_poll_ns && now_ns - st.last_poll_ns >= cfg.poll_interval_ns
+}
+
+/// Pure, zero-allocation state transition for one tick of the pacer loop.
+pub fn step(state: PacerState, cfg: Config, now_ns: u64, status: PollStatus) -> (PacerState, Action) {
+    let st = state
+    if status is .LockedOut {
+        st.mode = Mode.LockedOut
+        return (st, Action.Sleep(cfg.poll_interval_ns))
+    }
+
+    let active = cfg.force_on || (status is .Cs2Active)
+    if active {
+        st.last_cs2_seen_ns = now_ns
+        if !(st.mode is .Pacing) {
+            st.mode = Mode.Pacing
+            st.next_send_ns = now_ns
+        }
+    } else if st.mode is .Pacing {
+        if now_ns >= st.last_cs2_seen_ns && now_ns - st.last_cs2_seen_ns >= cfg.idle_timeout_ns {
+            st.mode = Mode.Idle
+            return (st, Action.Sleep(cfg.poll_interval_ns))
+        }
+    } else if st.mode is .LockedOut {
+        st.mode = Mode.Idle
+    }
+
+    match st.mode {
+        .Idle => (st, Action.Sleep(cfg.poll_interval_ns)),
+        .LockedOut => (st, Action.Sleep(cfg.poll_interval_ns)),
+        .Pacing => {
+            if now_ns >= st.next_send_ns {
+                st.seq += 1
+                st.sent_total += 1
+                let next = st.next_send_ns + cfg.interval_ns
+                if next < now_ns {
+                    st.missed_deadlines += 1
+                    st.next_send_ns = now_ns + cfg.interval_ns
+                } else {
+                    st.next_send_ns = next
+                }
+                (st, Action.SendNow)
+            } else {
+                (st, Action.Sleep(st.next_send_ns - now_ns))
+            }
+        },
+    }
+}
+
+/// Encodes one dummy UDP payload into a pre-allocated buffer without heap growth.
+pub fn encode_payload(mut buf: std.bytes.Bytes, mode: PayloadMode, seq: u64, now_ns: u64) {
+    buf.clear()
+    match mode {
+        .Zero => {
+            for _i in 0..18 {
+                buf.push_byte(0)
+            }
+        },
+        .Stamped => {
+            // "SPRK" (0x53 0x50 0x52 0x4B) + 8-byte seq + 8-byte tx_ns = 20 bytes
+            buf.push_byte(83)
+            buf.push_byte(80)
+            buf.push_byte(82)
+            buf.push_byte(75)
+            buf.push_u64_be(seq)
+            buf.push_u64_be(now_ns)
+        },
+    }
+}
+
+/// Returns true if `port` matches any inclusive range in `ranges`.
+pub fn port_matches(port: u64, ranges: [PortRange]) -> bool {
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if port >= r.lo && port <= r.hi {
+            return true
+        }
+    }
+    false
+}
+
+/// Combines TTL freshness and optional conntrack packet-counter deltas into an active verdict.
+pub fn conntrack_is_active(scan: ConntrackScan, prev_packets_sum: u64, had_prev: bool) -> bool {
+    if scan.matched_flows == 0 {
+        return false
+    }
+    if scan.active_by_ttl {
+        return true
+    }
+    scan.has_packet_counters && had_prev && scan.matched_packets_sum > prev_packets_sum
+}
+
+/// Zero-allocation scanner over raw `/proc/net/nf_conntrack` bytes.
+///
+/// Expected Linux 4.19 conntrack UDP line format:
+/// `ipv4 2 udp 17 <ttl> src=<orig_ip> dst=... sport=... dport=<orig_dport> [packets=<n> ...] src=<reply_ip> ... [ASSURED] ...`
+///
+/// Matches only the original-direction `src=` and `dport=`, checks `ranges`, and computes
+/// flow age against `udp_stream_timeout_s` (when `[ASSURED]` is present) or `udp_timeout_s`
+/// so lingering 120–180 s `[ASSURED]` UDP entries shut down promptly once traffic stops.
+pub fn conntrack_scan_bytes(
+    data: [u8],
+    gaming_ip: [u8],
+    ranges: [PortRange],
+    timeouts: ConntrackTimeouts,
+) -> ConntrackScan {
+    let active_by_ttl = false
+    let matched_flows: u64 = 0
+    let matched_packets_sum: u64 = 0
+    let has_packet_counters = false
+
+    let len = data.len()
+    let pos: u64 = 0
+    while pos < len {
+        let line_start = pos
+        while pos < len && data[pos] != 10 {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < len && data[pos] == 10 {
+            pos += 1
+        }
+        if line_end <= line_start {
+            continue
+        }
+
+        let cur = line_start
+        // Token 0: family (ipv4 / ipv6)
+        let (t0_s, t0_e, c1) = next_token(data, cur, line_end)
+        if t0_s >= t0_e {
+            continue
+        }
+        // Token 1: L3 proto num
+        let (t1_s, t1_e, c2) = next_token(data, c1, line_end)
+        if t1_s >= t1_e {
+            continue
+        }
+        // Token 2: L4 proto name — must be "udp"
+        let (t2_s, t2_e, c3) = next_token(data, c2, line_end)
+        if !bytes_eq_udp(data, t2_s, t2_e) {
+            continue
+        }
+        // Token 3: L4 proto num (17)
+        let (t3_s, t3_e, c4) = next_token(data, c3, line_end)
+        if t3_s >= t3_e {
+            continue
+        }
+        // Token 4: remaining TTL seconds
+        let (t4_s, t4_e, c5) = next_token(data, c4, line_end)
+        let (ttl_ok, ttl_s) = parse_u64_bytes(data, t4_s, t4_e)
+        if !ttl_ok {
+            continue
+        }
+
+        let scan_cur = c5
+        let src_count: u64 = 0
+        let seen_orig_dport = false
+        let seen_orig_packets = false
+        let ip_ok = gaming_ip.len() == 0
+        let port_ok = false
+        let is_assured = false
+        let line_packets: u64 = 0
+        let line_has_packets = false
+        let rejected = false
+
+        while scan_cur < line_end {
+            let (ts, te, next_c) = next_token(data, scan_cur, line_end)
+            scan_cur = next_c
+            if ts >= te {
+                break
+            }
+
+            if bytes_has_prefix4(data, ts, te, 115, 114, 99, 61) {
+                // "src="
+                src_count += 1
+                if src_count == 1 && gaming_ip.len() > 0 {
+                    ip_ok = bytes_eq_slice(data, ts + 4, te, gaming_ip)
+                    if !ip_ok {
+                        rejected = true
+                        break
+                    }
+                }
+            } else if !seen_orig_dport && src_count <= 1 && bytes_has_prefix6(data, ts, te, 100, 112, 111, 114, 116, 61) {
+                // "dport=" (original direction only)
+                seen_orig_dport = true
+                let (p_ok, port_val) = parse_u64_bytes(data, ts + 6, te)
+                if !p_ok || !port_matches(port_val, ranges) {
+                    rejected = true
+                    break
+                }
+                port_ok = true
+            } else if !seen_orig_packets && src_count <= 1 && bytes_has_prefix8_packets(data, ts, te) {
+                // "packets=" (original direction only)
+                seen_orig_packets = true
+                let (pk_ok, pk_val) = parse_u64_bytes(data, ts + 8, te)
+                if pk_ok {
+                    line_has_packets = true
+                    line_packets = pk_val
+                }
+            } else if bytes_eq_assured(data, ts, te) {
+                is_assured = true
+            }
+        }
+
+        if rejected || !ip_ok || !port_ok {
+            continue
+        }
+
+        matched_flows += 1
+        if line_has_packets {
+            has_packet_counters = true
+            matched_packets_sum += line_packets
+        }
+
+        let expected_max = if is_assured {
+            timeouts.udp_stream_timeout_s
+        } else {
+            timeouts.udp_timeout_s
+        }
+        let age_s = if ttl_s >= expected_max { 0 } else { expected_max - ttl_s }
+        if age_s <= timeouts.max_active_age_s {
+            active_by_ttl = true
+        }
+    }
+
+    ConntrackScan {
+        active_by_ttl: active_by_ttl,
+        matched_flows: matched_flows,
+        matched_packets_sum: matched_packets_sum,
+        has_packet_counters: has_packet_counters,
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+priv fn next_token(data: [u8], start: u64, end: u64) -> (u64, u64, u64) {
+    let i = start
+    while i < end && is_ws(data[i]) {
+        i += 1
+    }
+    let ts = i
+    while i < end && !is_ws(data[i]) {
+        i += 1
+    }
+    (ts, i, i)
+}
+
+priv fn bytes_eq_udp(data: [u8], s: u64, e: u64) -> bool {
+    e - s == 3 && data[s] == 117 && data[s + 1] == 100 && data[s + 2] == 112
+}
+
+priv fn bytes_eq_assured(data: [u8], s: u64, e: u64) -> bool {
+    // "[ASSURED]" = 91 65 83 83 85 82 69 68 93
+    e - s == 9 &&
+        data[s] == 91 &&
+        data[s + 1] == 65 &&
+        data[s + 2] == 83 &&
+        data[s + 3] == 83 &&
+        data[s + 4] == 85 &&
+        data[s + 5] == 82 &&
+        data[s + 6] == 69 &&
+        data[s + 7] == 68 &&
+        data[s + 8] == 93
+}
+
+priv fn bytes_has_prefix4(data: [u8], s: u64, e: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    e - s >= 4 && data[s] == a && data[s + 1] == b && data[s + 2] == c && data[s + 3] == d
+}
+
+priv fn bytes_has_prefix6(data: [u8], s: u64, e: u64, a: u8, b: u8, c: u8, d: u8, f: u8, g: u8) -> bool {
+    e - s >= 6 &&
+        data[s] == a &&
+        data[s + 1] == b &&
+        data[s + 2] == c &&
+        data[s + 3] == d &&
+        data[s + 4] == f &&
+        data[s + 5] == g
+}
+
+priv fn bytes_has_prefix8_packets(data: [u8], s: u64, e: u64) -> bool {
+    // "packets=" = 112 97 99 107 101 116 115 61
+    e - s >= 8 &&
+        data[s] == 112 &&
+        data[s + 1] == 97 &&
+        data[s + 2] == 99 &&
+        data[s + 3] == 107 &&
+        data[s + 4] == 101 &&
+        data[s + 5] == 116 &&
+        data[s + 6] == 115 &&
+        data[s + 7] == 61
+}
+
+priv fn bytes_eq_slice(data: [u8], s: u64, e: u64, target: [u8]) -> bool {
+    let n = target.len()
+    if e - s != n {
+        return false
+    }
+    for i in 0..n {
+        if data[s + i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_bytes(data: [u8], s: u64, e: u64) -> (bool, u64) {
+    if e <= s {
+        return (false, 0)
+    }
+    let acc: u64 = 0
+    for i in s..e {
+        let ch = data[i]
+        if ch < 48 || ch > 57 {
+            return (false, 0)
+        }
+        let digit = (ch - 48).to_u64()
+        if acc > (std.u64.MAX - digit) / 10 {
+            return (false, 0)
+        }
+        acc = acc * 10 + digit
+    }
+    (true, acc)
+}
